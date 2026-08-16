@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <title>良和の日記</title>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.0/papaparse.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
         import {
@@ -170,12 +170,12 @@
         <div class="side-section">
             <div class="side-section-title">ツール</div>
             <button class="btn-print" onclick="window.print()">印刷画面を表示</button>
-            <button class="btn-export" onclick="exportToCSV()">バックアップ(CSV出力)</button>
+            <button class="btn-export" onclick="exportToExcel()">バックアップ(Excel出力)</button>
         </div>
         
         <div class="side-section">
-            <div class="side-section-title">データ一括取り込み</div>
-            <input type="file" id="csvFile" accept=".csv" style="font-size: 0.7rem; width: 100%;">
+            <div class="side-section-title">データ一括取り込み（Excel/CSV）</div>
+            <input type="file" id="csvFile" accept=".xlsx,.xls,.csv" style="font-size: 0.7rem; width: 100%;">
         </div>
 
         <div class="side-section">
@@ -240,6 +240,29 @@
         const parts = String(str).split(/[-\/]/).map(Number);
         if (parts.length !== 3 || parts.some(isNaN)) return new Date(NaN);
         return new Date(parts[0], parts[1] - 1, parts[2]);
+    }
+
+    function parseFlexibleDate(raw) {
+        // Excel取り込み用：日付型のセルはJSのDateオブジェクトとして渡ってくる（SheetJSがExcelの
+        // シリアル値をUTCとして解釈するため、UTCの日付部分を採用する）。
+        // 万一テキストとして入力されている場合（全角数字・末尾の余分な句読点など）にも対応する。
+        // 実在しない日付（2月30日など）や桁数の異常（20226.6.29 など）は明示的にエラーとして返す。
+        let y, mo, d;
+        if (raw instanceof Date) {
+            if (isNaN(raw.getTime())) return { error: true };
+            y = raw.getUTCFullYear(); mo = raw.getUTCMonth() + 1; d = raw.getUTCDate();
+        } else {
+            const normalized = String(raw).normalize('NFKC').trim().replace(/[。.]+$/, '');
+            const m = normalized.match(/^(\d{4})[.\/](\d{1,2})[.\/](\d{1,2})$/);
+            if (!m) return { error: true };
+            y = parseInt(m[1], 10); mo = parseInt(m[2], 10); d = parseInt(m[3], 10);
+        }
+        if (mo < 1 || mo > 12) return { error: true };
+        const check = new Date(y, mo - 1, d);
+        if (check.getFullYear() !== y || check.getMonth() !== mo - 1 || check.getDate() !== d) {
+            return { error: true }; // 実在しない日付（4/31など）を弾く
+        }
+        return { error: false, year: y, month: mo, day: d };
     }
 
     function initCloudSync() {
@@ -321,70 +344,98 @@
     }
 
     document.getElementById('csvFile').addEventListener('change', function(e) {
-        Papa.parse(e.target.files[0], {
-            header: false, skipEmptyLines: true,
-            complete: async function(results) {
-                const data = results.data;
-                const { db, doc, writeBatch, APP_PASSCODE } = window.__firebase;
-                let newCount = 0;
-                let skippedCount = 0;
-                const rowsToImport = [];
-                data.forEach((row, index) => {
-                    if (index < 2 && row[0] && row[0].includes("テキスト")) return;
-                    if (!row[0] || row[0] === "月日" || row[0] === "Date") return;
-                    const d = parseLocalDate(row[0]);
-                    const entry = {
-                        date: row[0],
-                        year: isNaN(d) ? "不明" : d.getFullYear(),
-                        monthDay: isNaN(d) ? row[0] : (d.getMonth()+1) + '/' + d.getDate(),
-                        dayOfWeek: row[1] || "",
-                        weather: row[2] || "-",
-                        plan: row[3] || "-",
-                        text: row[4] || "",
-                        passcode: APP_PASSCODE
-                    };
-                    const exists = entries.some(e => e.date === entry.date);
-                    if (!exists) { rowsToImport.push(entry); newCount++; } else { skippedCount++; }
-                });
-                // Firestoreのバッチ書き込みは1回あたり最大500件までのため、
-                // 450件ずつのまとまり（チャンク）に分けて送信する
-                const CHUNK_SIZE = 450;
-                try {
-                    for (let i = 0; i < rowsToImport.length; i += CHUNK_SIZE) {
-                        const chunk = rowsToImport.slice(i, i + CHUNK_SIZE);
-                        const batch = writeBatch(db);
-                        chunk.forEach(entry => {
-                            batch.set(doc(db, "entries", dateToDocId(entry.date)), entry);
-                        });
-                        await batch.commit();
-                    }
-                    alert(newCount + ' 件の新しい日記をクラウドに取り込みました\n（' + skippedCount + ' 件は既に取り込み済みのためスキップしました）');
-                } catch (err) {
-                    console.error(err);
-                    alert('取り込み中にエラーが発生しました。通信環境を確認し、もう一度お試しください。');
-                }
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async function(evt) {
+            try {
+                const buf = new Uint8Array(evt.target.result);
+                const workbook = XLSX.read(buf, { type: 'array', cellDates: true });
+                const sheet = workbook.Sheets[workbook.SheetNames[0]];
+                // header:1 で「配列の配列」として読み込む（1行目から順に row[0],row[1]...）
+                const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: '' });
+                await importRows(rows);
+            } catch (err) {
+                console.error(err);
+                alert('ファイルの読み込みに失敗しました。Excel(.xlsx)またはCSV形式のファイルかご確認ください。');
+            } finally {
+                e.target.value = ''; // 同じファイルを選び直しても change イベントが発火するようにリセット
             }
-        });
+        };
+        reader.readAsArrayBuffer(file);
     });
 
-    function csvField(value) {
-        // RFC4180形式：フィールドを "" で囲み、内部の "" は "" にエスケープする。
-        // これにより、本文に改行やカンマが含まれていても1つのセルとして保持される。
-        const s = String(value ?? '');
-        return `"${s.replace(/"/g, '""')}"`;
+    async function importRows(rows) {
+        const { db, doc, writeBatch, APP_PASSCODE } = window.__firebase;
+        let newCount = 0;
+        let skippedCount = 0;
+        const rowsToImport = [];
+        const errorRows = [];
+
+        rows.forEach((row, index) => {
+            const raw = row[0];
+            if (raw === undefined || raw === null || String(raw).trim() === '') return; // 空行は無視
+
+            const { error, year, month, day } = parseFlexibleDate(raw);
+            if (error) {
+                // 先頭付近（タイトル行・見出し行）で数字を含まないものは、見出しとみなして黙ってスキップ
+                if (index < 3 && !/\d/.test(String(raw))) return;
+                errorRows.push({ rowNum: index + 1, raw });
+                return;
+            }
+
+            const dayOfWeek = ["日","月","火","水","木","金","土"][new Date(year, month - 1, day).getDay()];
+            const entry = {
+                date: `${year}/${month}/${day}`,
+                year: year,
+                monthDay: `${month}/${day}`,
+                dayOfWeek: dayOfWeek,
+                weather: row[2] || "-",
+                plan: row[3] || "-",
+                text: String(row[4] || "").trim(),
+                passcode: APP_PASSCODE
+            };
+            const exists = entries.some(e => e.date === entry.date);
+            if (!exists) { rowsToImport.push(entry); newCount++; } else { skippedCount++; }
+        });
+
+        // Firestoreのバッチ書き込みは1回あたり最大500件までのため、
+        // 450件ずつのまとまり（チャンク）に分けて送信する
+        const CHUNK_SIZE = 450;
+        try {
+            for (let i = 0; i < rowsToImport.length; i += CHUNK_SIZE) {
+                const chunk = rowsToImport.slice(i, i + CHUNK_SIZE);
+                const batch = writeBatch(db);
+                chunk.forEach(entry => {
+                    batch.set(doc(db, "entries", dateToDocId(entry.date)), entry);
+                });
+                await batch.commit();
+            }
+            let msg = newCount + ' 件の新しい日記をクラウドに取り込みました\n（' + skippedCount + ' 件は既に取り込み済みのためスキップしました）';
+            if (errorRows.length > 0) {
+                msg += '\n\n⚠️ 日付が読み取れなかった行が' + errorRows.length + '件あり、取り込まれていません：\n'
+                    + errorRows.slice(0, 10).map(r => `・${r.rowNum}行目: "${r.raw}"`).join('\n')
+                    + (errorRows.length > 10 ? `\n…他${errorRows.length - 10}件` : '')
+                    + '\n\nExcel側で日付の書式をご確認の上、修正して再度取り込んでください（正しい行はすでに反映済みです）。';
+            }
+            alert(msg);
+        } catch (err) {
+            console.error(err);
+            alert('取り込み中にエラーが発生しました。通信環境を確認し、もう一度お試しください。');
+        }
     }
 
-    function exportToCSV() {
-        let csvRows = [["月日","曜","天気","予定","記事"].map(csvField).join(",")];
+    function exportToExcel() {
         const sorted = [...entries].sort((a,b) => parseLocalDate(a.date) - parseLocalDate(b.date));
-        sorted.forEach(e => {
-            csvRows.push([e.date, e.dayOfWeek, e.weather, e.plan, e.text].map(csvField).join(","));
-        });
-        const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvRows.join("\r\n")], { type: 'text/csv;charset=utf-8;' });
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(blob);
-        link.download = `diary_backup_${new Date().toISOString().split('T')[0]}.csv`;
-        link.click();
+        const data = [
+            ["月日","曜","天気","予定","記事"],
+            ...sorted.map(e => [e.date, e.dayOfWeek, e.weather, e.plan, e.text])
+        ];
+        const ws = XLSX.utils.aoa_to_sheet(data);
+        ws['!cols'] = [{wch:10}, {wch:4}, {wch:10}, {wch:10}, {wch:80}];
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "日記");
+        XLSX.writeFile(wb, `diary_backup_${new Date().toISOString().split('T')[0]}.xlsx`);
     }
 
     function escapeHtml(str) {
