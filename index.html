@@ -327,6 +327,7 @@
                 const data = results.data;
                 const { db, doc, writeBatch, APP_PASSCODE } = window.__firebase;
                 let newCount = 0;
+                let skippedCount = 0;
                 const rowsToImport = [];
                 data.forEach((row, index) => {
                     if (index < 2 && row[0] && row[0].includes("テキスト")) return;
@@ -343,7 +344,7 @@
                         passcode: APP_PASSCODE
                     };
                     const exists = entries.some(e => e.date === entry.date);
-                    if (!exists) { rowsToImport.push(entry); newCount++; }
+                    if (!exists) { rowsToImport.push(entry); newCount++; } else { skippedCount++; }
                 });
                 // Firestoreのバッチ書き込みは1回あたり最大500件までのため、
                 // 450件ずつのまとまり（チャンク）に分けて送信する
@@ -357,7 +358,7 @@
                         });
                         await batch.commit();
                     }
-                    alert(newCount + ' 件の新しい日記をクラウドに取り込みました');
+                    alert(newCount + ' 件の新しい日記をクラウドに取り込みました\n（' + skippedCount + ' 件は既に取り込み済みのためスキップしました）');
                 } catch (err) {
                     console.error(err);
                     alert('取り込み中にエラーが発生しました。通信環境を確認し、もう一度お試しください。');
