@@ -7,7 +7,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
         import {
-            getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot
+            getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, writeBatch
         } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
         // ▼▼▼ Firebase設定（プロジェクト: yoshikazu-diary） ▼▼▼
@@ -32,7 +32,7 @@
         const entriesCol = collection(db, "entries");
 
         // グローバル（window）に公開し、既存の<script>内の関数からアクセスできるようにする
-        window.__firebase = { db, entriesCol, doc, setDoc, deleteDoc, onSnapshot, APP_PASSCODE };
+        window.__firebase = { db, entriesCol, doc, setDoc, deleteDoc, onSnapshot, writeBatch, APP_PASSCODE };
     </script>
     <style>
         :root {
@@ -318,7 +318,7 @@
             header: false, skipEmptyLines: true,
             complete: async function(results) {
                 const data = results.data;
-                const { db, doc, setDoc, APP_PASSCODE } = window.__firebase;
+                const { db, doc, writeBatch, APP_PASSCODE } = window.__firebase;
                 let newCount = 0;
                 const rowsToImport = [];
                 data.forEach((row, index) => {
@@ -338,9 +338,17 @@
                     const exists = entries.some(e => e.date === entry.date);
                     if (!exists) { rowsToImport.push(entry); newCount++; }
                 });
+                // Firestoreのバッチ書き込みは1回あたり最大500件までのため、
+                // 450件ずつのまとまり（チャンク）に分けて送信する
+                const CHUNK_SIZE = 450;
                 try {
-                    for (const entry of rowsToImport) {
-                        await setDoc(doc(db, "entries", dateToDocId(entry.date)), entry);
+                    for (let i = 0; i < rowsToImport.length; i += CHUNK_SIZE) {
+                        const chunk = rowsToImport.slice(i, i + CHUNK_SIZE);
+                        const batch = writeBatch(db);
+                        chunk.forEach(entry => {
+                            batch.set(doc(db, "entries", dateToDocId(entry.date)), entry);
+                        });
+                        await batch.commit();
                     }
                     alert(newCount + ' 件の新しい日記をクラウドに取り込みました');
                 } catch (err) {
