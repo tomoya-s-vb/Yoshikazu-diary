@@ -135,6 +135,7 @@
             min-height: 320px; /* 縦幅を少し狭めて正方形に近づけました */
             outline: none; 
             word-break: break-all;
+            white-space: pre-wrap;
             background-image: radial-gradient(#eee 1px, transparent 1px);
             background-size: 30px 30px;
         }
@@ -222,13 +223,23 @@
     window.onload = () => {
         const today = new Date().toISOString().split('T')[0];
         document.getElementById('dateInput').value = today;
-        render();
+        document.getElementById('diaryList').innerHTML =
+            "<p style='text-align:center; color:#666;'>クラウドに接続中...</p>";
         initCloudSync();
     };
 
     function dateToDocId(dateStr) {
         // Firestoreのドキュメント名には "/" を使えないため "-" に変換
         return dateStr.replace(/\//g, '-');
+    }
+
+    function parseLocalDate(str) {
+        // "YYYY-MM-DD" または "YYYY/M/D" 形式の文字列を、
+        // タイムゾーンによる日付ズレが起きない形でDateオブジェクトに変換する
+        // （new Date("YYYY-MM-DD") はUTC解釈されるため、環境によって前日にズレることがある）
+        const parts = String(str).split(/[-\/]/).map(Number);
+        if (parts.length !== 3 || parts.some(isNaN)) return new Date(NaN);
+        return new Date(parts[0], parts[1] - 1, parts[2]);
     }
 
     function initCloudSync() {
@@ -243,17 +254,13 @@
             alert('クラウドへの接続に失敗しました。ネット接続を確認してください。\n（一時的にローカル保存の内容を表示しています）');
         });
     }
-
-    async function save() {
-        // 各操作（addEntry/deleteEntry/updateEntry）内で個別にFirestoreへ書き込むため、
-        // ここでは何もしない（onSnapshotが自動でrender()する）。互換のため残置。
-    }
+    
 
     async function addEntry() {
         const dateVal = document.getElementById('dateInput').value;
         const text = document.getElementById('diaryInput').value;
         if(!dateVal || !text) return alert("日付と本文を入力してください");
-        const d = new Date(dateVal);
+        const d = parseLocalDate(dateVal);
         const entry = {
             date: dateVal.replace(/-/g, '/'),
             year: d.getFullYear(),
@@ -324,7 +331,7 @@
                 data.forEach((row, index) => {
                     if (index < 2 && row[0] && row[0].includes("テキスト")) return;
                     if (!row[0] || row[0] === "月日" || row[0] === "Date") return;
-                    const d = new Date(row[0].replace(/\//g, '-'));
+                    const d = parseLocalDate(row[0]);
                     const entry = {
                         date: row[0],
                         year: isNaN(d) ? "不明" : d.getFullYear(),
@@ -359,15 +366,32 @@
         });
     });
 
+    function csvField(value) {
+        // RFC4180形式：フィールドを "" で囲み、内部の "" は "" にエスケープする。
+        // これにより、本文に改行やカンマが含まれていても1つのセルとして保持される。
+        const s = String(value ?? '');
+        return `"${s.replace(/"/g, '""')}"`;
+    }
+
     function exportToCSV() {
-        let csvRows = ["月日,曜,天気,予定,記事"];
-        const sorted = [...entries].sort((a,b) => new Date(a.date.replace(/\//g, '-')) - new Date(b.date.replace(/\//g, '-')));
-        sorted.forEach(e => csvRows.push(`${e.date},${e.dayOfWeek},${e.weather},${e.plan},${e.text.replace(/,/g, '、')}`));
-        const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvRows.join("\n")], { type: 'text/csv;charset=utf-8;' });
+        let csvRows = [["月日","曜","天気","予定","記事"].map(csvField).join(",")];
+        const sorted = [...entries].sort((a,b) => parseLocalDate(a.date) - parseLocalDate(b.date));
+        sorted.forEach(e => {
+            csvRows.push([e.date, e.dayOfWeek, e.weather, e.plan, e.text].map(csvField).join(","));
+        });
+        const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvRows.join("\r\n")], { type: 'text/csv;charset=utf-8;' });
         const link = document.createElement("a");
         link.href = URL.createObjectURL(blob);
         link.download = `diary_backup_${new Date().toISOString().split('T')[0]}.csv`;
         link.click();
+    }
+
+    function escapeHtml(str) {
+        // 本文に "<" ">" "&" などが含まれていると、そのままHTMLに差し込んだ際に
+        // タグとして解釈されて表示が崩れることがあるため、安全な文字に変換する
+        const div = document.createElement('div');
+        div.textContent = String(str ?? '');
+        return div.innerHTML;
     }
 
     function render() {
@@ -404,7 +428,7 @@
                         <div class="year-card">
                             <div class="year-label">${e.year}年<button class="btn-delete" onclick="deleteEntry('${e.date}')" title="削除">×</button></div>
                             <div class="meta-area">${e.dayOfWeek}曜 / ${e.weather} / ${e.plan}</div>
-                            <div class="diary-text-area" contenteditable="true" onblur="updateEntry('${e.date}', this.innerText)">${e.text}</div>
+                            <div class="diary-text-area" contenteditable="true" onblur="updateEntry('${e.date}', this.innerText)">${escapeHtml(e.text)}</div>
                         </div>
                     `).join('')}
                 </div>
